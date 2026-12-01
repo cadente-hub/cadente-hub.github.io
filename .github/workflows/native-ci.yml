@@ -47,7 +47,7 @@ on:
         default: ""
         type: string
       only:
-        description: "Y1 (ADR 0091): `lint` runs only the lint job (and windows_filter) on `preflight/<sha>` of the private repository, with no status, no package and no release"
+        description: "Y1 (ADR 0091): `lint` runs the lint, the Linux build, tests and ruler (and windows_filter) on `preflight/<sha>` of the private repository, with no status, no package and no release"
         required: false
         default: ""
         type: string
@@ -1210,10 +1210,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  # The pre-flight (`only=lint`) also builds and runs the Linux suite: 19 of the 21 red runs of 2026-11-27 to
+  # 2026-12-01 that failed in tests or the ruler failed on Linux too, and a red there never needs to reach main.
   build-tests-linux:
     name: build-tests ${{ matrix.os }}
     needs: resolve
-    if: *build-tests-if
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions: *read-only
@@ -1611,7 +1613,7 @@ jobs:
   tests-linux:
     name: ${{ matrix.kind }} ${{ matrix.os }}${{ matrix.part && format(' {0}/{1}', matrix.part, matrix.total) || '' }}
     needs: [resolve, build-tests-linux]
-    if: *build-tests-if
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions: *tests-permissions
