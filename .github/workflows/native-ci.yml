@@ -1,10 +1,11 @@
 name: native-ci
-run-name: native-ci ${{ inputs.sha }}${{ inputs.channel == 'stable' && ' stable' || '' }}
+run-name: native-ci ${{ inputs.sha || 'scheduled-beta' }}${{ inputs.channel == 'stable' && ' stable' || (inputs.publish_beta && ' beta' || '') }}
 
-# One run per commit of the private main (ADR 0082 W3): lint, tests and the ruler on the three systems,
-# and beside them the packages. `publish` waits for the three systems green, the basic smoke and the
-# signature, so a beta leaves the same run that proved its commit. The stable channel comes from
-# native-promote through native-release, which dispatches this workflow with `channel: stable`.
+# Per-push runs validate main (lint, tests and the ruler on the three systems) without building
+# release packages. Beta releases are built and published on a daily schedule at 07:00, 12:00 and
+# 17:00 BRT (10:00, 15:00 and 20:00 UTC) from the latest green commit on main with code changes
+# since the previous beta, or on demand with `publish_beta: true` / `native-release.yml`.
+# The stable channel comes from native-promote through native-release (`channel: stable`).
 # The long measurement (P1, P2, P4, P5 and P6) runs beside and after `publish` and gives the commit
 # `native-ci/perf`, which native-promote requires (W10, ADR 0082 §7, as Zed's nightly leaves perf out).
 on:
@@ -61,9 +62,14 @@ on:
         required: false
         default: false
         type: boolean
-  # Safety net for a push that dispatched no run: every 3 hours, and only for a HEAD no run has seen.
+      publish_beta:
+        description: "Build packages and publish a beta release for this SHA (normal push runs only test; scheduled runs at 07:00, 12:00 and 17:00 BRT publish automatically)"
+        required: false
+        default: false
+        type: boolean
+  # Publish a beta with the latest green changes from main every day at 07:00, 12:00 and 17:00 BRT (UTC-3).
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: '0 10,15,20 * * *'
 
 # One group per commit, as Zed's run_tests.yml does on main (`github.sha` in the group): every commit of the
 # private main has its own run, in parallel, and none cancels or waits for another. A shared group holds one
@@ -100,6 +106,7 @@ jobs:
     outputs:
       sha: ${{ steps.resolve_sha.outputs.sha }}
       skip: ${{ steps.resolve_sha.outputs.skip }}
+      already_green: ${{ steps.resolve_sha.outputs.already_green }}
       channel: ${{ steps.resolve_sha.outputs.channel }}
       docs_only: ${{ steps.changes.outputs.docs_only }}
       lint_only: ${{ steps.resolve_sha.outputs.lint_only }}
@@ -123,10 +130,15 @@ jobs:
       - name: Resolve and validate SHA
         id: resolve_sha
         env:
+          GH_TOKEN: ${{ github.token }}
           PRIVATE_TOKEN: ${{ secrets.CATARINA_PRIVATE_READ_TOKEN }}
           INPUT_SHA: ${{ inputs.sha }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_ONLY: ${{ inputs.only }}
+          INPUT_PUBLISH_BETA: ${{ inputs.publish_beta }}
+          INPUT_WARM_UP: ${{ inputs.warm_up }}
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          INPUT_PLANT_FAILURE: ${{ inputs.plant_failure }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
@@ -135,64 +147,140 @@ jobs:
           case "$CHANNEL" in beta|stable) ;; *) echo "::error::Unknown channel: $CHANNEL"; exit 1 ;; esac
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            SHA="$INPUT_SHA"
-          else
-            # schedule trigger: resolve HEAD of private main
-            SHA=$(git ls-remote "https://x-access-token:${PRIVATE_TOKEN}@github.com/${PRIVATE_REPO}.git" refs/heads/main | awk '{print $1}')
-            if [ -z "$SHA" ]; then
-              echo "::error::Could not resolve main HEAD for ${PRIVATE_REPO}"
-              exit 1
-            fi
-            # A commit any run already took (green, red or still running) has native-ci statuses. A red
-            # one is not run again: a failure is fixed by a new commit, never retried (ADR 0076 R2), and
-            # rerunning it every hour held the queue in front of the next push.
-            SEEN=$(curl -sf "https://api.github.com/repos/${PRIVATE_REPO}/commits/${SHA}/statuses?per_page=100" \
+          commit_green() {
+            local c="$1"
+            local green
+            green="$(curl -sf "https://api.github.com/repos/${PRIVATE_REPO}/commits/${c}/status?per_page=100" \
               -H "Authorization: Bearer ${PRIVATE_TOKEN}" -H "Accept: application/vnd.github+json" 2>/dev/null \
-              | jq '[.[] | select(.context | startswith("native-ci/"))] | length' 2>/dev/null || echo 0)
-            if [ "${SEEN:-0}" -gt 0 ]; then
-              echo "SHA $SHA already has a native-ci run. Skipping."
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
+              | jq '[.statuses[] | select(.state == "success" and (.context == "native-ci/macos-15" or .context == "native-ci/ubuntu-latest" or .context == "native-ci/windows-latest"))] | length' 2>/dev/null || echo 0)"
+            [ "${green:-0}" = 3 ]
+          }
 
-          if ! printf '%s' "$SHA" | grep -qE '^[0-9a-f]{40}$'; then
-            echo "::error::Invalid SHA format (must be 40 hex digits): $SHA"
-            exit 1
-          fi
+          commit_seen() {
+            local c="$1"
+            local seen
+            seen="$(curl -sf "https://api.github.com/repos/${PRIVATE_REPO}/commits/${c}/statuses?per_page=100" \
+              -H "Authorization: Bearer ${PRIVATE_TOKEN}" -H "Accept: application/vnd.github+json" 2>/dev/null \
+              | jq '[.[] | select(.context | startswith("native-ci/"))] | length' 2>/dev/null || echo 0)"
+            [ "${seen:-0}" -gt 0 ]
+          }
 
           # The clone stays for the next steps; it has every commit and tree, and the blobs of $SHA.
           # Y13 (ADR 0091): a refused or dropped connection is not the commit's fault: three tries.
-          for attempt in 1 2 3; do
-            rm -rf "$RUNNER_TEMP/private"
-            git clone --filter=blob:none "https://x-access-token:${PRIVATE_TOKEN}@github.com/${PRIVATE_REPO}.git" "$RUNNER_TEMP/private" >/dev/null 2>&1 && break
-            if [ "$attempt" = 3 ]; then echo "::error::Could not clone the private repository after 3 attempts"; exit 1; fi
-            sleep $((attempt * 5))
-          done
-          cd "$RUNNER_TEMP/private"
-          git checkout "$SHA" >/dev/null 2>&1
-          # Y1 (ADR 0091): `only=lint` takes a commit that is the tip of `preflight/<sha>` and not yet on
-          # main; it runs the lint and writes nothing to the private repository.
-          LINT_ONLY=false
-          case "${INPUT_ONLY:-}" in
-            "") ;;
-            lint)
-              LINT_ONLY=true
-              TIP="$(git rev-parse "refs/remotes/origin/preflight/${SHA}" 2>/dev/null || true)"
-              if [ "$TIP" != "$SHA" ]; then
-                echo "::error::only=lint needs the branch preflight/${SHA} at ${SHA}."
-                exit 1
-              fi
-              ;;
-            *) echo "::error::Unknown only: ${INPUT_ONLY}"; exit 1 ;;
-          esac
-          if [ "$LINT_ONLY" = false ] && ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "::error::SHA $SHA is not an ancestor of main."
-            exit 1
-          fi
-          echo "lint_only=$LINT_ONLY" >> "$GITHUB_OUTPUT"
+          clone_private() {
+            for attempt in 1 2 3; do
+              rm -rf "$RUNNER_TEMP/private"
+              git clone --filter=blob:none "https://x-access-token:${PRIVATE_TOKEN}@github.com/${PRIVATE_REPO}.git" "$RUNNER_TEMP/private" >/dev/null 2>&1 && return 0
+              if [ "$attempt" = 3 ]; then echo "::error::Could not clone the private repository after 3 attempts"; exit 1; fi
+              sleep $((attempt * 5))
+            done
+          }
 
+          ALREADY_GREEN=false
+          LINT_ONLY=false
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SHA="$INPUT_SHA"
+            if ! printf '%s' "$SHA" | grep -qE '^[0-9a-f]{40}$'; then
+              echo "::error::Invalid SHA format (must be 40 hex digits): $SHA"
+              exit 1
+            fi
+            clone_private
+            cd "$RUNNER_TEMP/private"
+            git checkout "$SHA" >/dev/null 2>&1
+            # Y1 (ADR 0091): `only=lint` takes a commit that is the tip of `preflight/<sha>` and not yet on
+            # main; it runs the lint and writes nothing to the private repository.
+            case "${INPUT_ONLY:-}" in
+              "") ;;
+              lint)
+                LINT_ONLY=true
+                TIP="$(git rev-parse "refs/remotes/origin/preflight/${SHA}" 2>/dev/null || true)"
+                if [ "$TIP" != "$SHA" ]; then
+                  echo "::error::only=lint needs the branch preflight/${SHA} at ${SHA}."
+                  exit 1
+                fi
+                ;;
+              *) echo "::error::Unknown only: ${INPUT_ONLY}"; exit 1 ;;
+            esac
+            if [ "$LINT_ONLY" = false ] && ! git merge-base --is-ancestor "$SHA" origin/main; then
+              echo "::error::SHA $SHA is not an ancestor of main."
+              exit 1
+            fi
+            if [ "$CHANNEL" = "beta" ] && [ "$INPUT_PUBLISH_BETA" = "true" ] && [ "$LINT_ONLY" = "false" ] \
+                && [ "$INPUT_WARM_UP" != "true" ] && [ "$INPUT_FORCE_BUILD" != "true" ] && [ "$INPUT_PLANT_FAILURE" != "true" ]; then
+              if commit_green "$SHA"; then
+                ALREADY_GREEN=true
+                echo "SHA $SHA is already green on all three systems; skipping tests and packaging directly."
+              fi
+            fi
+          else
+            # Scheduled beta (07:00, 12:00 and 17:00 BRT): publish the newest green commit on main
+            # with code changes since the last beta. If HEAD is red or pending, fall back to the
+            # newest green commit ahead of the last beta; if HEAD was never tested, test and publish it.
+            MAIN_HEAD=$(git ls-remote "https://x-access-token:${PRIVATE_TOKEN}@github.com/${PRIVATE_REPO}.git" refs/heads/main | awk '{print $1}')
+            if [ -z "$MAIN_HEAD" ] || ! printf '%s' "$MAIN_HEAD" | grep -qE '^[0-9a-f]{40}$'; then
+              echo "::error::Could not resolve main HEAD for ${PRIVATE_REPO}"
+              exit 1
+            fi
+            LAST_BETA_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+              --jq '[.[] | select(.prerelease) | .body | capture("(?m)^commit: (?<c>[0-9a-f]{40})$").c][0] // ""' 2>/dev/null || true)"
+            if [ -n "$LAST_BETA_SHA" ] && [ "$MAIN_HEAD" = "$LAST_BETA_SHA" ]; then
+              echo "main HEAD ($MAIN_HEAD) is already published as the latest beta. Skipping."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            clone_private
+            cd "$RUNNER_TEMP/private"
+            SHA=""
+            if commit_green "$MAIN_HEAD"; then
+              SHA="$MAIN_HEAD"
+              ALREADY_GREEN=true
+              echo "main HEAD ($MAIN_HEAD) is already green on all three systems; packaging directly."
+            elif ! commit_seen "$MAIN_HEAD"; then
+              SHA="$MAIN_HEAD"
+              ALREADY_GREEN=false
+              echo "main HEAD ($MAIN_HEAD) has no native-ci run yet; testing and publishing if green."
+            else
+              echo "main HEAD ($MAIN_HEAD) is not green yet; searching for the newest green commit since last beta (${LAST_BETA_SHA:-none})."
+              for C in $(git rev-list --first-parent --max-count=100 "${MAIN_HEAD}^" 2>/dev/null); do
+                [ "$C" = "$LAST_BETA_SHA" ] && break
+                if commit_green "$C"; then
+                  SHA="$C"
+                  ALREADY_GREEN=true
+                  echo "Selected newest green commit $SHA (ahead of last beta ${LAST_BETA_SHA:-none})."
+                  break
+                fi
+              done
+            fi
+            if [ -z "$SHA" ]; then
+              echo "No green commit newer than last beta (${LAST_BETA_SHA:-none}). Skipping."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git checkout "$SHA" >/dev/null 2>&1
+            if [ -n "$LAST_BETA_SHA" ] && git cat-file -e "${LAST_BETA_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --no-renames --name-only "$LAST_BETA_SHA" "$SHA")"
+              CODE="$(printf '%s\n' "$CHANGED" | grep -vE '^(docs/|design/|\.claude/|[^/]+\.md$)' | grep -c . || true)"
+              CONFORMANCE="$(printf '%s\n' "$CHANGED" | grep -c '^docs/conformance/' || true)"
+              if [ -z "$CHANGED" ] || { [ "$CODE" = 0 ] && [ "$CONFORMANCE" = 0 ]; }; then
+                READ_BY_BUILD=""
+                if [ -n "$CHANGED" ]; then
+                  READS="$(grep -rhE --include='*.rs' 'include_(str|bytes)!|rerun-if-changed' . 2>/dev/null || true)"
+                  while IFS= read -r FILE; do
+                    if printf '%s' "$READS" | grep -qF "$FILE"; then READ_BY_BUILD="$FILE"; break; fi
+                  done <<< "$CHANGED"
+                fi
+                if [ -z "$READ_BY_BUILD" ]; then
+                  echo "No code changes since last beta (${LAST_BETA_SHA:0:12}). Skipping."
+                  echo "skip=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              fi
+            fi
+          fi
+
+          echo "lint_only=$LINT_ONLY" >> "$GITHUB_OUTPUT"
+          echo "already_green=$ALREADY_GREEN" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
@@ -211,7 +299,8 @@ jobs:
           SHA: ${{ steps.resolve_sha.outputs.sha }}
           CHANNEL: ${{ steps.resolve_sha.outputs.channel }}
           # A warm-up run compiles whatever the commit changed: it exists to save the caches.
-          FORCE_BUILD: ${{ (github.ref != 'refs/heads/main' && inputs.force_build) || inputs.warm_up || inputs.only == 'lint' }}
+          # Scheduled runs already verified code changes since the last published beta in resolve_sha.
+          FORCE_BUILD: ${{ (github.ref != 'refs/heads/main' && inputs.force_build) || inputs.warm_up || inputs.only == 'lint' || github.event_name == 'schedule' || steps.resolve_sha.outputs.already_green == 'true' }}
         run: |
           set -euo pipefail
           echo "::add-mask::${PRIVATE_TOKEN}"
@@ -270,6 +359,7 @@ jobs:
           SHA: ${{ steps.resolve_sha.outputs.sha }}
           CHANNEL: ${{ steps.resolve_sha.outputs.channel }}
           WARM_UP: ${{ inputs.warm_up }}
+          WANT_BETA_PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish_beta }}
         run: |
           set -euo pipefail
           BASE="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)"
@@ -285,8 +375,12 @@ jobs:
             # runs in parallel never take the same number, and an older commit never outranks a newer one.
             N="$(git rev-list --count "$SHA")"
             VERSION="${BASE}-beta.${N}"
+            if [ "$WANT_BETA_PUBLISH" != "true" ]; then
+              echo "Push CI run (publish_beta=false): tests only, no beta package or release."
+              RELEASE=false
+            fi
             # A commit becomes one beta: a second run of it tests again and publishes nothing.
-            if gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq '.[] | select(.prerelease) | .body' | grep -qxF "commit: ${SHA}"; then
+            if [ "$RELEASE" = true ] && gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq '.[] | select(.prerelease) | .body' | grep -qxF "commit: ${SHA}"; then
               echo "$SHA already has a beta; this run tests and publishes nothing."
               RELEASE=false
             fi
@@ -309,7 +403,7 @@ jobs:
 
       - name: Compute test build plan (full vs delta)
         id: test_plan
-        if: steps.resolve_sha.outputs.skip == 'false' && steps.changes.outputs.docs_only != 'true' && inputs.only != 'lint'
+        if: steps.resolve_sha.outputs.skip == 'false' && steps.changes.outputs.docs_only != 'true' && inputs.only != 'lint' && steps.resolve_sha.outputs.already_green != 'true'
         working-directory: ${{ runner.temp }}/private
         env:
           GH_TOKEN: ${{ github.token }}
@@ -544,7 +638,7 @@ jobs:
       # A run from another branch tests this workflow and leaves the commit's statuses alone, and so does
       # a warm-up run, which tests a commit that already has its verdict.
       - name: Publish the statuses
-        if: steps.resolve_sha.outputs.skip == 'false' && github.ref == 'refs/heads/main' && !inputs.warm_up && inputs.only != 'lint'
+        if: steps.resolve_sha.outputs.skip == 'false' && steps.resolve_sha.outputs.already_green != 'true' && github.ref == 'refs/heads/main' && !inputs.warm_up && inputs.only != 'lint'
         env:
           PRIVATE_WRITE_TOKEN: ${{ secrets.CATARINA_PRIVATE_READ_TOKEN }}
           SHA: ${{ steps.resolve_sha.outputs.sha }}
@@ -613,7 +707,7 @@ jobs:
   lint:
     name: lint ${{ matrix.os }}
     needs: resolve
-    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true'
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
     runs-on: ${{ matrix.os }}
     # Without a limit a hung step holds the run, and the queue behind it, for six hours.
     timeout-minutes: 45
@@ -916,7 +1010,7 @@ jobs:
   build-tests-macos:
     name: build-tests ${{ matrix.os }}
     needs: resolve
-    if: &build-tests-if needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.lint_only != 'true'
+    if: &build-tests-if needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.lint_only != 'true' && needs.resolve.outputs.already_green != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions: &read-only
@@ -1227,7 +1321,7 @@ jobs:
   build-tests-linux:
     name: build-tests ${{ matrix.os }}
     needs: resolve
-    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true'
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions: *read-only
@@ -1625,7 +1719,7 @@ jobs:
   tests-linux:
     name: ${{ matrix.kind }} ${{ matrix.os }}${{ matrix.part && format(' {0}/{1}', matrix.part, matrix.total) || '' }}
     needs: [resolve, build-tests-linux]
-    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true'
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions: *tests-permissions
@@ -1711,7 +1805,7 @@ jobs:
   report:
     name: report
     needs: [resolve, lint, build-tests-macos, build-tests-linux, build-tests-windows, tests-macos, ruler-macos, tests-linux, tests-windows]
-    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true'
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -2539,12 +2633,13 @@ jobs:
 
   publish:
     # Holds the release token and compiles nothing. It runs only when the three systems are green
-    # (`report`), the packages passed the basic smoke and the payloads are signed. Only a run from main
-    # publishes; on another branch this job lists what it would publish.
+    # (`report` or an already-green commit selected for a beta release), the packages passed the
+    # basic smoke and the payloads are signed. Only a run from main publishes; on another branch
+    # this job lists what it would publish.
     name: publish
     # W10: the basic smoke ran in each package job, which `sign` needs; the long measurement does not hold it.
     needs: [resolve, report, sign]
-    if: needs.report.outputs.green == 'true' && needs.resolve.outputs.publish == 'true'
+    if: always() && !cancelled() && needs.resolve.result == 'success' && needs.sign.result == 'success' && needs.resolve.outputs.publish == 'true' && ((needs.report.result == 'success' && needs.report.outputs.green == 'true') || (needs.report.result == 'skipped' && needs.resolve.outputs.already_green == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

@@ -39,5 +39,9 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$SHA" | grep -qE '^[0-9a-f]{40}$' || { echo "::error::Invalid SHA: $SHA"; exit 1; }
-          gh workflow run native-ci.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f sha="$SHA" -f channel="$CHANNEL"
+          ARGS=(-f sha="$SHA" -f channel="$CHANNEL")
+          if [ "$CHANNEL" = "beta" ]; then
+            ARGS+=(-f publish_beta=true)
+          fi
+          gh workflow run native-ci.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" "${ARGS[@]}"
           echo "native-ci $CHANNEL started for $SHA"
