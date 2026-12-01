@@ -773,6 +773,18 @@ jobs:
             echo "cargo xtask lines" > "$RUNNER_TEMP/failed_step"
             exit 1
           fi
+          # A feature of a dependency the workspace must never turn on (`.config/forbidden-features.toml`); a commit
+          # that does not have the file yet has nothing to check.
+          if [ -f .config/forbidden-features.toml ]; then
+            echo "Passo: cargo xtask forbid"
+            if cargo --config .ci/.cargo/config.toml xtask forbid >> "$LOG" 2>&1; then
+              echo "Resultado: OK"
+            else
+              echo "Resultado: FALHOU"
+              echo "cargo xtask forbid" > "$RUNNER_TEMP/failed_step"
+              exit 1
+            fi
+          fi
           echo "Passo: jscpd 4.3.0 (.jscpd.json)"
           set +e
           npx --yes jscpd@4.3.0 --config .jscpd.json --reporters console,json --output "$RUNNER_TEMP/jscpd" crates xtask build >> "$LOG" 2>&1
