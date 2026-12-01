@@ -1962,12 +1962,18 @@ jobs:
           key: sccache-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: sccache-${{ matrix.target }}-
 
-      - name: AppImage tool (Linux)
+      # `appimagetool` downloads its own runtime when it builds, and that download failed once (run 46673899982) and
+      # failed the package as if it were the code's. The runtime is fetched here, with retries, and `xtask bundle`
+      # hands it over (`APPIMAGE_RUNTIME_FILE`). The name says "Download" so `infra-retry.sh` reads a failure as infrastructure.
+      - name: Download the AppImage tool and runtime (Linux)
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          BASE=https://github.com/AppImage
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o appimagetool "$BASE/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/appimage-runtime" "$BASE/type2-runtime/releases/download/continuous/runtime-x86_64"
           chmod +x appimagetool
           sudo mv appimagetool /usr/local/bin/appimagetool
+          echo "APPIMAGE_RUNTIME_FILE=$RUNNER_TEMP/appimage-runtime" >> "$GITHUB_ENV"
 
       - name: Installer tool cache (Windows)
         if: runner.os == 'Windows'
