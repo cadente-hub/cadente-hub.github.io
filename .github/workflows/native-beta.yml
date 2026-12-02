@@ -1,0 +1,35 @@
+name: Beta Release
+run-name: Beta Release ${{ inputs.sha || 'main' }}
+
+# Publishes a beta with the latest green code changes from the private main repository
+# every day at 07:00, 12:00 and 17:00 BRT (10:00, 15:00 and 20:00 UTC).
+# Uses off-peak minutes (:07 and :37) because GitHub Actions frequently drops :00 crons;
+# the resolve job enforces a 90-minute cooldown so only one beta leaves per window.
+on:
+  schedule:
+    - cron: '7 10,15,20 * * *'
+    - cron: '37 10,15,20 * * *'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Optional private repo commit SHA (40 hex); leave empty to publish the newest green commit on main"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: native-beta-${{ github.ref }}-${{ inputs.sha || 'scheduled' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: ./.github/workflows/native-ci.yml
+    with:
+      sha: ${{ inputs.sha || '' }}
+      channel: beta
+      publish_beta: true
+    secrets: inherit

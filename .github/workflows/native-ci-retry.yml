@@ -11,7 +11,7 @@ name: native-ci-retry
 # reruns the failed jobs of a run only after the run is complete.
 on:
   workflow_run:
-    workflows: [native-ci, native-perf]
+    workflows: [native-ci, Beta Release, native-perf]
     types: [completed]
 
 permissions:

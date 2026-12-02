@@ -63,17 +63,27 @@ on:
         default: false
         type: boolean
       publish_beta:
-        description: "Build packages and publish a beta release for this SHA (normal push runs only test; scheduled runs at 07:00, 12:00 and 17:00 BRT publish automatically)"
+        description: "Build packages and publish a beta release for this SHA (normal push runs only test; scheduled/manual beta publishes run in native-beta.yml)"
         required: false
         default: false
         type: boolean
-  # Publish a beta with the latest green changes from main every day at 07:00, 12:00 and 17:00 BRT (UTC-3).
-  # Uses off-peak minutes (:07 and :37) because GitHub Actions frequently drops top-of-the-hour (:00)
-  # cron events under global load. The resolve job enforces a 90-minute cooldown so only one beta
-  # leaves per window even when both crons fire.
-  schedule:
-    - cron: '7 10,15,20 * * *'
-    - cron: '37 10,15,20 * * *'
+  workflow_call:
+    inputs:
+      sha:
+        description: "Optional private repo commit SHA (40 hex); empty resolves the newest green commit on main"
+        required: false
+        default: ""
+        type: string
+      channel:
+        description: "Release channel (beta or stable)"
+        required: false
+        default: beta
+        type: string
+      publish_beta:
+        description: "Build packages and publish a beta release"
+        required: false
+        default: false
+        type: boolean
 
 # One group per commit, as Zed's run_tests.yml does on main (`github.sha` in the group): every commit of the
 # private main has its own run, in parallel, and none cancels or waits for another. A shared group holds one
@@ -183,7 +193,7 @@ jobs:
           ALREADY_GREEN=false
           LINT_ONLY=false
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          if [ -n "$INPUT_SHA" ]; then
             SHA="$INPUT_SHA"
             if ! printf '%s' "$SHA" | grep -qE '^[0-9a-f]{40}$'; then
               echo "::error::Invalid SHA format (must be 40 hex digits): $SHA"
@@ -218,21 +228,23 @@ jobs:
               fi
             fi
           else
-            # Scheduled beta (07:00, 12:00 and 17:00 BRT): publish the newest green commit on main
-            # with code changes since the last beta. If HEAD is red or pending, fall back to the
-            # newest green commit ahead of the last beta; if HEAD was never tested, test and publish it.
-            ACTIVE_SCHED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/native-ci.yml/runs?event=schedule&status=in_progress&per_page=10" \
-              --jq --argjson cur "${GITHUB_RUN_ID}" '[.workflow_runs[] | select(.id != $cur)] | length' 2>/dev/null || echo 0)"
-            if [ "${ACTIVE_SCHED:-0}" -gt 0 ]; then
-              echo "Another scheduled native-ci run is already in progress. Skipping."
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+            # Scheduled or manual Beta Release without explicit SHA: publish the newest green commit
+            # on main with code changes since the last beta. If HEAD is red or pending, fall back to
+            # the newest green commit ahead of the last beta; if HEAD was never tested, test and publish it.
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              ACTIVE_SCHED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/native-beta.yml/runs?event=schedule&status=in_progress&per_page=10" \
+                --jq --argjson cur "${GITHUB_RUN_ID}" '[.workflow_runs[] | select(.id != $cur)] | length' 2>/dev/null || echo 0)"
+              if [ "${ACTIVE_SCHED:-0}" -gt 0 ]; then
+                echo "Another scheduled Beta Release run is already in progress. Skipping."
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
             fi
             LAST_BETA_META="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
               --jq '[.[] | select(.prerelease) | {published_at, sha: ((.body | capture("(?m)^commit: (?<c>[0-9a-f]{40})$").c) // "")}][0] // empty' 2>/dev/null || true)"
             LAST_BETA_SHA="$(printf '%s' "$LAST_BETA_META" | jq -r '.sha // empty' 2>/dev/null || true)"
             LAST_BETA_AT="$(printf '%s' "$LAST_BETA_META" | jq -r '.published_at // empty' 2>/dev/null || true)"
-            if [ -n "$LAST_BETA_AT" ]; then
+            if [ "$EVENT_NAME" = "schedule" ] && [ -n "$LAST_BETA_AT" ]; then
               LAST_BETA_EPOCH="$(date -d "$LAST_BETA_AT" +%s 2>/dev/null || echo 0)"
               NOW_EPOCH="$(date +%s)"
               if [ "$LAST_BETA_EPOCH" -gt 0 ] && [ $((NOW_EPOCH - LAST_BETA_EPOCH)) -lt 5400 ]; then
@@ -321,8 +333,8 @@ jobs:
           SHA: ${{ steps.resolve_sha.outputs.sha }}
           CHANNEL: ${{ steps.resolve_sha.outputs.channel }}
           # A warm-up run compiles whatever the commit changed: it exists to save the caches.
-          # Scheduled runs already verified code changes since the last published beta in resolve_sha.
-          FORCE_BUILD: ${{ (github.ref != 'refs/heads/main' && inputs.force_build) || inputs.warm_up || inputs.only == 'lint' || github.event_name == 'schedule' || steps.resolve_sha.outputs.already_green == 'true' }}
+          # Auto-resolved beta runs already verified code changes since the last published beta in resolve_sha.
+          FORCE_BUILD: ${{ (github.ref != 'refs/heads/main' && inputs.force_build) || inputs.warm_up || inputs.only == 'lint' || inputs.sha == '' || steps.resolve_sha.outputs.already_green == 'true' }}
         run: |
           set -euo pipefail
           echo "::add-mask::${PRIVATE_TOKEN}"
