@@ -105,6 +105,7 @@ permissions:
 
 env:
   PRIVATE_REPO: jeancatarina/catarina-claude
+  CARGO_TERM_COLOR: never
   # The v4 parity ruler drives three live windows and takes every test thread for 100 to 190 s, so it
   # runs in a job of its own: there it no longer holds back the other 2000 tests, and it reports first.
   RULER: test(=live::parity::v4_parity_actions_only_shrink_the_pending_list)
@@ -843,6 +844,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           echo "Passo: cargo fmt --all --check"
+          echo "== cargo fmt --all --check ==" >> "$RUNNER_TEMP/ci-build.log"
           if cargo fmt --all --check >> "$RUNNER_TEMP/ci-build.log" 2>&1; then
             echo "Resultado: OK"
           else
@@ -894,6 +896,7 @@ jobs:
               { echo "mod o1_probe {"; sed -n '100,180p' "$FIRST"; echo "}"; } > crates/app/src/o1_probe.rs ;;
           esac
           echo "Passo: cargo xtask lines"
+          echo "== cargo xtask lines ==" >> "$LOG"
           if cargo --config .ci/.cargo/config.toml xtask lines >> "$LOG" 2>&1; then
             echo "Resultado: OK"
           else
@@ -905,6 +908,7 @@ jobs:
           # that does not have the file yet has nothing to check.
           if [ -f .config/forbidden-features.toml ]; then
             echo "Passo: cargo xtask forbid"
+            echo "== cargo xtask forbid ==" >> "$LOG"
             if cargo --config .ci/.cargo/config.toml xtask forbid >> "$LOG" 2>&1; then
               echo "Resultado: OK"
             else
@@ -914,6 +918,7 @@ jobs:
             fi
           fi
           echo "Passo: jscpd 4.3.0 (.jscpd.json)"
+          echo "== jscpd 4.3.0 ==" >> "$LOG"
           set +e
           npx --yes jscpd@4.3.0 --config .jscpd.json --reporters console,json --output "$RUNNER_TEMP/jscpd" crates xtask build >> "$LOG" 2>&1
           JSCPD_EXIT=$?
@@ -937,11 +942,12 @@ jobs:
             CLIPPY_TARGETS=""
             for P in $DELTA_PACKAGES; do CLIPPY_TARGETS="$CLIPPY_TARGETS -p $P"; done
           fi
-          echo "Passo: cargo clippy ${CLIPPY_TARGETS} --all-targets -- -D warnings"
+          echo "Passo: cargo clippy ${CLIPPY_TARGETS} --all-targets --keep-going -- -D warnings"
+          echo "== cargo clippy ${CLIPPY_TARGETS} ==" >> "$RUNNER_TEMP/ci-build.log"
           CLIPPY_RAW="$RUNNER_TEMP/clippy_raw.log"
           START=$(date +%s)
           set +e
-          cargo clippy --config .ci/.cargo/config.toml $CLIPPY_TARGETS --all-targets --timings --message-format short -- -D warnings > "$CLIPPY_RAW" 2>&1
+          cargo clippy --config .ci/.cargo/config.toml $CLIPPY_TARGETS --all-targets --keep-going --timings -- -D warnings > "$CLIPPY_RAW" 2>&1
           CLIPPY_EXIT=$?
           set -e
           echo "compile_s=$(( $(date +%s) - START ))" >> "$RUNNER_TEMP/metrics.env"
@@ -966,10 +972,15 @@ jobs:
           printf '[package]\nname = "cadente-core"\nversion = "0.0.0"\nedition = "2021"\nautotests = false\n[[bin]]\nname = "gate-probe"\npath = "src/main.rs"\ntest = false\n[[test]]\nname = "it"\npath = "src/main.rs"\n[workspace]\n' > "$PROBE/Cargo.toml"
           printf 'fn main() { let _ = std::process::Command::new("forbidden"); }\n' > "$PROBE/src/main.rs"
           if cargo clippy --manifest-path "$PROBE/Cargo.toml" -- -A clippy::all -D clippy::disallowed_methods > "$RUNNER_TEMP/lint-probe.log" 2>&1; then
+            { echo "== invariants: lint-probe =="; cat "$RUNNER_TEMP/lint-probe.log"; } >> "$RUNNER_TEMP/ci-build.log"
             echo '::error::The invariant gate accepted a forbidden process call'
             exit 1
           fi
-          grep -q 'disallowed method' "$RUNNER_TEMP/lint-probe.log"
+          if ! grep -q 'disallowed method' "$RUNNER_TEMP/lint-probe.log"; then
+            { echo "== invariants: lint-probe =="; cat "$RUNNER_TEMP/lint-probe.log"; } >> "$RUNNER_TEMP/ci-build.log"
+            echo '::error::The invariant probe failed for an unexpected reason (see ci-logs)'
+            exit 1
+          fi
           cat > "$PROBE/src/main.rs" <<'RS'
           fn main() {}
           #[test]
@@ -983,15 +994,20 @@ jobs:
           for PROFILE in default ci; do
             export GATE_ATTEMPTS="attempts-$PROFILE"
             if cargo nextest run --manifest-path "$PROBE/Cargo.toml" --config-file "$PWD/.config/nextest.toml" --profile "$PROFILE" > "$RUNNER_TEMP/retry-probe-$PROFILE.log" 2>&1; then
+              { echo "== invariants: retry-probe-$PROFILE =="; cat "$RUNNER_TEMP/retry-probe-$PROFILE.log"; } >> "$RUNNER_TEMP/ci-build.log"
               echo "::error::The $PROFILE profile hid a failing test"
               exit 1
             fi
             if [ ! -f "$PROBE/$GATE_ATTEMPTS" ]; then
-              cat "$RUNNER_TEMP/retry-probe-$PROFILE.log" >> "$RUNNER_TEMP/ci-build.log"
+              { echo "== invariants: retry-probe-$PROFILE =="; cat "$RUNNER_TEMP/retry-probe-$PROFILE.log"; } >> "$RUNNER_TEMP/ci-build.log"
               echo "::error::The $PROFILE profile did not run the probe test"
               exit 1
             fi
-            test "$(cat "$PROBE/$GATE_ATTEMPTS")" = 1
+            if [ "$(cat "$PROBE/$GATE_ATTEMPTS")" != "1" ]; then
+              { echo "== invariants: retry-probe-$PROFILE =="; cat "$RUNNER_TEMP/retry-probe-$PROFILE.log"; } >> "$RUNNER_TEMP/ci-build.log"
+              echo "::error::The $PROFILE profile retried a failing test (attempts=$(cat "$PROBE/$GATE_ATTEMPTS"))"
+              exit 1
+            fi
           done
           rm -f "$RUNNER_TEMP/failed_step"
 
@@ -1012,7 +1028,7 @@ jobs:
               echo "native-ci ${JOB_KIND} ${MATRIX_OS} ${SHA}: falhou em ${FAILED_STEP}"
               echo "run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
               echo
-              cat "$RUNNER_TEMP/ci-build.log" 2>/dev/null || true
+              sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/ci-build.log" 2>/dev/null || true
             } > "$RUNNER_TEMP/sealed.log"
             node "$RUNNER_TEMP/scripts/ci-log-crypto.cjs" encrypt "$RUNNER_TEMP/scripts/ci-log-key.pub.pem" \
               "$RUNNER_TEMP/sealed.log" "$RUNNER_TEMP/sealed/ci-log.enc.json"
@@ -1324,7 +1340,7 @@ jobs:
               echo "native-ci ${JOB_KIND} ${MATRIX_OS} ${SHA}: falhou em ${FAILED_STEP}"
               echo "run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
               echo
-              cat "$RUNNER_TEMP/ci-build.log" 2>/dev/null || true
+              sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/ci-build.log" 2>/dev/null || true
             } > "$RUNNER_TEMP/sealed.log"
             node "$RUNNER_TEMP/scripts/ci-log-crypto.cjs" encrypt "$RUNNER_TEMP/scripts/ci-log-key.pub.pem" \
               "$RUNNER_TEMP/sealed.log" "$RUNNER_TEMP/sealed/ci-log.enc.json"
@@ -1693,7 +1709,7 @@ jobs:
               sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/ci-build.log" 2>/dev/null \
                 | grep -E '^ *(PASS|FAIL|SLOW|FLAKY|LEAK|SKIP|TIMEOUT|Starting|Summary|Finished) ' || true
             else
-              cat "$RUNNER_TEMP/ci-build.log" 2>/dev/null || true
+              sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/ci-build.log" 2>/dev/null || true
             fi
           } > "$RUNNER_TEMP/sealed.log"
           node "$RUNNER_TEMP/scripts/ci-log-crypto.cjs" encrypt "$RUNNER_TEMP/scripts/ci-log-key.pub.pem" \
@@ -1810,7 +1826,7 @@ jobs:
           BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
-          for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh; do
+          for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem; do
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
       - name: Clone private repository, Rust toolchain and nextest
@@ -1829,16 +1845,45 @@ jobs:
           WINDOWS_FILTER: ${{ inputs.windows_filter }}
         run: |
           echo "Passo: cargo nextest run -E <filtro do diff> (Windows)"
-          cargo nextest run --workspace --no-fail-fast --no-tests=pass -E "$WINDOWS_FILTER" > "$RUNNER_TEMP/preflight.log" 2>&1 \
-            && echo "Resultado: OK" \
-            || { echo "Resultado: FALHOU (o log não sai: nomes de arquivos privados)"; exit 1; }
+          if cargo nextest run --workspace --no-fail-fast --no-tests=pass -E "$WINDOWS_FILTER" > "$RUNNER_TEMP/preflight.log" 2>&1; then
+            echo "Resultado: OK"
+          else
+            echo "Resultado: FALHOU (o log completo vai criptografado para ci-logs)"
+            exit 1
+          fi
+      - name: Seal the preflight Windows log
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/sealed"
+          {
+            echo "native-ci preflight-windows ${{ needs.resolve.outputs.sha }} (${{ job.status }})"
+            echo "run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            if [ "${{ job.status }}" = "success" ]; then
+              sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/preflight.log" 2>/dev/null \
+                | grep -E '^ *(PASS|FAIL|SLOW|FLAKY|LEAK|SKIP|TIMEOUT|Starting|Summary|Finished) ' || true
+            else
+              sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/preflight.log" 2>/dev/null || true
+            fi
+          } > "$RUNNER_TEMP/sealed.log"
+          node "$RUNNER_TEMP/scripts/ci-log-crypto.cjs" encrypt "$RUNNER_TEMP/scripts/ci-log-key.pub.pem" \
+            "$RUNNER_TEMP/sealed.log" "$RUNNER_TEMP/sealed/ci-log.enc.json"
+          rm -f "$RUNNER_TEMP/sealed.log"
+      - name: Upload the sealed preflight Windows log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-log-windows-latest-preflight
+          path: ${{ runner.temp }}/sealed/
+          if-no-files-found: ignore
+          retention-days: 1
 
   # Compiles nothing: decrypts the sealed logs and timings into the private ci-logs branch, records one
   # commit status per system (green only when its lint, build-tests, tests 1/2, tests 2/2 and ruler are),
   # decides the Supabase deploy and keeps one generation of each Rust cache.
   report:
     name: report
-    needs: [resolve, lint, build-tests-macos, build-tests-linux, build-tests-windows, tests-macos, ruler-macos, tests-linux, tests-windows]
+    needs: [resolve, lint, build-tests-macos, build-tests-linux, build-tests-windows, tests-macos, ruler-macos, tests-linux, tests-windows, preflight-windows]
     if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1990,7 +2035,7 @@ jobs:
           BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
-          for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh; do
+          for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem; do
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
 
@@ -2036,6 +2081,29 @@ jobs:
           name: bridge-extension
           path: target/bridge-extension/chromium
           if-no-files-found: warn
+          retention-days: 1
+
+      - name: Seal the browser extension log
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/sealed"
+          {
+            echo "native-ci bridge-extension ${{ needs.resolve.outputs.sha }} (${{ job.status }})"
+            echo "run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/ext.log" 2>/dev/null || true
+          } > "$RUNNER_TEMP/sealed.log"
+          node "$RUNNER_TEMP/scripts/ci-log-crypto.cjs" encrypt "$RUNNER_TEMP/scripts/ci-log-key.pub.pem" \
+            "$RUNNER_TEMP/sealed.log" "$RUNNER_TEMP/sealed/ci-log.enc.json"
+          rm -f "$RUNNER_TEMP/sealed.log"
+
+      - name: Upload the sealed browser extension log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-log-bridge-extension
+          path: ${{ runner.temp }}/sealed/
+          if-no-files-found: ignore
           retention-days: 1
 
   # Start both macOS packages immediately at `t=0` (4 concurrent macOS slots with `lint` + `build-tests`
@@ -2588,6 +2656,7 @@ jobs:
           CHANNEL: ${{ needs.resolve.outputs.channel }}
         run: |
           set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/release-notes.log") 2>&1
           # The notes are what a person using the app wants to know, and nothing else (read like Zed's
           # "Release Notes:" and Warp's CHANGELOG lines). A commit says it with a trailer
           # `Release-Note: Added|Improved|Fixed|Changed|Removed <what the person sees>.`; `N/A` says none.
@@ -2649,8 +2718,8 @@ jobs:
           {
             echo "native-ci sign ${{ needs.resolve.outputs.sha }}"
             echo "run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            for F in "$RUNNER_TEMP/xtask-build.log" "$RUNNER_TEMP/sign.log"; do
-              [ -s "$F" ] && { echo; echo "== $(basename "$F")"; cat "$F"; }
+            for F in "$RUNNER_TEMP/xtask-build.log" "$RUNNER_TEMP/sign.log" "$RUNNER_TEMP/release-notes.log"; do
+              [ -s "$F" ] && { echo; echo "== $(basename "$F")"; sed 's/\x1b\[[0-9;]*m//g' "$F"; }
             done
           } > "$RUNNER_TEMP/sealed.log" 2>&1 || true
           node "$RUNNER_TEMP/ci-log-crypto.cjs" encrypt "$RUNNER_TEMP/ci-log-key.pub.pem" \
