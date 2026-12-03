@@ -1,5 +1,5 @@
 name: native-ci
-run-name: native-ci ${{ inputs.sha || 'scheduled-beta' }}${{ inputs.channel == 'stable' && ' stable' || (inputs.publish_beta && ' beta' || '') }}
+run-name: native-ci ${{ inputs.sha || 'scheduled-beta' }}${{ inputs.only == 'focus' && format(' focus:{0}', inputs.focus_target) || (inputs.only == 'lint' && ' preflight' || (inputs.channel == 'stable' && ' stable' || (inputs.publish_beta && ' beta' || ''))) }}
 
 # Per-push runs validate main (lint, tests and the ruler on the three systems) without building
 # release packages. Beta releases are built and published on a daily schedule at 07:00, 12:00 and
@@ -48,7 +48,17 @@ on:
         default: ""
         type: string
       only:
-        description: "Y1 (ADR 0091): `lint` runs the lint, the Linux build, tests and ruler (and windows_filter) on `preflight/<sha>` of the private repository, with no status, no package and no release"
+        description: "Y1 (ADR 0091): `lint` runs the full pre-flight on `preflight/<sha>`; `focus` runs only `focus_target` (fail-fast re-check before full pre-flight), with no status, no package and no release"
+        required: false
+        default: ""
+        type: string
+      focus_target:
+        description: "Fail-fast target when only=focus: lint-linux, lint-windows, tests-linux, ruler-linux, or preflight-windows"
+        required: false
+        default: ""
+        type: string
+      focus_filter:
+        description: "Optional nextest -E filter when only=focus and focus_target=tests-linux"
         required: false
         default: ""
         type: string
@@ -92,7 +102,7 @@ on:
 # the feed backwards, so runs may finish in any order. Only a second dispatch of the same SHA queues behind
 # the first. The schedule has no SHA: it gets its own group per run.
 concurrency:
-  group: native-ci-${{ github.ref }}-${{ inputs.only == 'lint' && 'preflight-' || '' }}${{ inputs.sha || github.run_id }}
+  group: native-ci-${{ github.ref }}-${{ inputs.only == 'focus' && format('focus-{0}-', inputs.focus_target) || (inputs.only == 'lint' && 'preflight-' || '') }}${{ inputs.sha || github.run_id }}
   cancel-in-progress: false
 
 # The lint, tests, ruler and package jobs compile hundreds of third-party crates, and a build script can
@@ -125,6 +135,7 @@ jobs:
       channel: ${{ steps.resolve_sha.outputs.channel }}
       docs_only: ${{ steps.changes.outputs.docs_only }}
       lint_only: ${{ steps.resolve_sha.outputs.lint_only }}
+      focus_target: ${{ steps.resolve_sha.outputs.focus_target }}
       base: ${{ steps.changes.outputs.base }}
       toolchain_changed: ${{ steps.changes.outputs.toolchain_changed }}
       toolchain: ${{ steps.changes.outputs.toolchain }}
@@ -150,6 +161,7 @@ jobs:
           INPUT_SHA: ${{ inputs.sha }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_ONLY: ${{ inputs.only }}
+          INPUT_FOCUS_TARGET: ${{ inputs.focus_target }}
           INPUT_PUBLISH_BETA: ${{ inputs.publish_beta }}
           INPUT_WARM_UP: ${{ inputs.warm_up }}
           INPUT_FORCE_BUILD: ${{ inputs.force_build }}
@@ -193,6 +205,7 @@ jobs:
 
           ALREADY_GREEN=false
           LINT_ONLY=false
+          FOCUS_TARGET=""
 
           if [ -n "$INPUT_SHA" ]; then
             SHA="$INPUT_SHA"
@@ -203,16 +216,27 @@ jobs:
             clone_private
             cd "$RUNNER_TEMP/private"
             git checkout "$SHA" >/dev/null 2>&1
-            # Y1 (ADR 0091): `only=lint` takes a commit that is the tip of `preflight/<sha>` and not yet on
-            # main; it runs the lint and writes nothing to the private repository.
+            # Y1 (ADR 0091): `only=lint` (full pre-flight) and `only=focus` (fail-fast re-check) take a commit
+            # that is the tip of `preflight/<sha>` and not yet on main; they write nothing to the private repo.
             case "${INPUT_ONLY:-}" in
               "") ;;
-              lint)
+              lint|focus)
                 LINT_ONLY=true
                 TIP="$(git rev-parse "refs/remotes/origin/preflight/${SHA}" 2>/dev/null || true)"
                 if [ "$TIP" != "$SHA" ]; then
-                  echo "::error::only=lint needs the branch preflight/${SHA} at ${SHA}."
+                  echo "::error::only=${INPUT_ONLY} needs the branch preflight/${SHA} at ${SHA}."
                   exit 1
+                fi
+                if [ "$INPUT_ONLY" = "focus" ]; then
+                  case "${INPUT_FOCUS_TARGET:-}" in
+                    lint-linux|lint-windows|tests-linux|ruler-linux|preflight-windows)
+                      FOCUS_TARGET="$INPUT_FOCUS_TARGET"
+                      ;;
+                    *)
+                      echo "::error::Unknown focus_target for only=focus: ${INPUT_FOCUS_TARGET:-<empty>}"
+                      exit 1
+                      ;;
+                  esac
                 fi
                 ;;
               *) echo "::error::Unknown only: ${INPUT_ONLY}"; exit 1 ;;
@@ -315,6 +339,7 @@ jobs:
           fi
 
           echo "lint_only=$LINT_ONLY" >> "$GITHUB_OUTPUT"
+          echo "focus_target=$FOCUS_TARGET" >> "$GITHUB_OUTPUT"
           echo "already_green=$ALREADY_GREEN" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -335,7 +360,7 @@ jobs:
           CHANNEL: ${{ steps.resolve_sha.outputs.channel }}
           # A warm-up run compiles whatever the commit changed: it exists to save the caches.
           # Auto-resolved beta runs already verified code changes since the last published beta in resolve_sha.
-          FORCE_BUILD: ${{ (github.ref != 'refs/heads/main' && inputs.force_build) || inputs.warm_up || inputs.only == 'lint' || inputs.sha == '' || steps.resolve_sha.outputs.already_green == 'true' }}
+          FORCE_BUILD: ${{ (github.ref != 'refs/heads/main' && inputs.force_build) || inputs.warm_up || steps.resolve_sha.outputs.lint_only == 'true' || inputs.sha == '' || steps.resolve_sha.outputs.already_green == 'true' }}
         run: |
           set -euo pipefail
           echo "::add-mask::${PRIVATE_TOKEN}"
@@ -387,7 +412,7 @@ jobs:
 
       - name: Number the release
         id: version
-        if: steps.resolve_sha.outputs.skip == 'false' && steps.changes.outputs.docs_only != 'true' && inputs.only != 'lint'
+        if: steps.resolve_sha.outputs.skip == 'false' && steps.changes.outputs.docs_only != 'true' && steps.resolve_sha.outputs.lint_only != 'true'
         working-directory: ${{ runner.temp }}/private
         env:
           GH_TOKEN: ${{ github.token }}
@@ -438,7 +463,7 @@ jobs:
 
       - name: Compute test build plan (full vs delta)
         id: test_plan
-        if: steps.resolve_sha.outputs.skip == 'false' && steps.changes.outputs.docs_only != 'true' && inputs.only != 'lint' && steps.resolve_sha.outputs.already_green != 'true'
+        if: steps.resolve_sha.outputs.skip == 'false' && steps.changes.outputs.docs_only != 'true' && steps.resolve_sha.outputs.already_green != 'true'
         working-directory: ${{ runner.temp }}/private
         env:
           GH_TOKEN: ${{ github.token }}
@@ -673,7 +698,7 @@ jobs:
       # A run from another branch tests this workflow and leaves the commit's statuses alone, and so does
       # a warm-up run, which tests a commit that already has its verdict.
       - name: Publish the statuses
-        if: steps.resolve_sha.outputs.skip == 'false' && steps.resolve_sha.outputs.already_green != 'true' && github.ref == 'refs/heads/main' && !inputs.warm_up && inputs.only != 'lint'
+        if: steps.resolve_sha.outputs.skip == 'false' && steps.resolve_sha.outputs.already_green != 'true' && github.ref == 'refs/heads/main' && !inputs.warm_up && steps.resolve_sha.outputs.lint_only != 'true'
         env:
           PRIVATE_WRITE_TOKEN: ${{ secrets.CATARINA_PRIVATE_READ_TOKEN }}
           SHA: ${{ steps.resolve_sha.outputs.sha }}
@@ -742,7 +767,7 @@ jobs:
   lint:
     name: lint ${{ matrix.os }}
     needs: resolve
-    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true' && (needs.resolve.outputs.focus_target == '' || needs.resolve.outputs.focus_target == 'lint-linux' || needs.resolve.outputs.focus_target == 'lint-windows')
     runs-on: ${{ matrix.os }}
     # Without a limit a hung step holds the run, and the queue behind it, for six hours.
     timeout-minutes: 45
@@ -754,7 +779,8 @@ jobs:
         # The pre-flight (`only: lint`) leaves macOS out: the plan Free has five macOS runners, a pre-flight
         # beside a run of main took one of them and the jobs of the run waited for a runner until GitHub
         # cancelled them after 15 minutes (44 of the last 120 red jobs). macOS lint still runs on main.
-        os: ${{ fromJSON(inputs.only == 'lint' && '["ubuntu-latest","windows-latest"]' || '["macos-15","ubuntu-latest","windows-latest"]') }}
+        # In fail-fast focus mode (`only: focus`), only the previously failed OS runs.
+        os: ${{ fromJSON(needs.resolve.outputs.focus_target == 'lint-linux' && '["ubuntu-latest"]' || (needs.resolve.outputs.focus_target == 'lint-windows' && '["windows-latest"]' || (needs.resolve.outputs.lint_only == 'true' && '["ubuntu-latest","windows-latest"]' || '["macos-15","ubuntu-latest","windows-latest"]'))) }}
     defaults:
       run:
         shell: bash
@@ -938,7 +964,7 @@ jobs:
       - name: Clippy (cargo clippy)
         run: |
           CLIPPY_TARGETS="--workspace"
-          if [ -n "$DELTA_PACKAGES" ] && [ "$LINT_ONLY" != "true" ]; then
+          if [ -n "$DELTA_PACKAGES" ]; then
             CLIPPY_TARGETS=""
             for P in $DELTA_PACKAGES; do CLIPPY_TARGETS="$CLIPPY_TARGETS -p $P"; done
           fi
@@ -1371,7 +1397,7 @@ jobs:
   build-tests-linux:
     name: build-tests ${{ matrix.os }}
     needs: resolve
-    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true' && (needs.resolve.outputs.focus_target == '' || needs.resolve.outputs.focus_target == 'tests-linux' || needs.resolve.outputs.focus_target == 'ruler-linux')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions: *read-only
@@ -1559,6 +1585,7 @@ jobs:
         env:
           MODE: ${{ steps.dl.outputs.mode }}
           RULER_IN_DELTA: ${{ steps.dl.outputs.ruler_in_delta }}
+          FOCUS_FILTER: ${{ inputs.focus_filter }}
         run: |
           NEXTEST_RAW="$RUNNER_TEMP/nextest_raw.log"
           START=$(date +%s)
@@ -1569,7 +1596,40 @@ jobs:
             THREADS_FLAG="--test-threads 4"
           fi
 
-          if [ "$KIND" = "ruler" ]; then
+          if [ "$KIND" = "focus" ]; then
+            FILTER_EXPR="${FOCUS_FILTER:-not ${RULER}}"
+            echo "Passo: cargo nextest run --archive-file (focus fail-fast, modo $MODE)"
+            if [ "$MODE" = "delta" ]; then
+              DELTA_EXPR=""
+              for P in $DELTA_PACKAGES; do
+                [ -n "$DELTA_EXPR" ] && DELTA_EXPR="$DELTA_EXPR | "
+                DELTA_EXPR="${DELTA_EXPR}package(${P})"
+              done
+              BASE_RAW="$RUNNER_TEMP/nextest_base_raw.log"
+              DELTA_RAW="$RUNNER_TEMP/nextest_delta_raw.log"
+              set +e
+              cargo-nextest nextest run --archive-file "$RUNNER_TEMP/base/nextest-base.tar.zst" --extract-to . --extract-overwrite \
+                --workspace-remap . --profile ci --no-tests=pass -E "not (${DELTA_EXPR}) & (${FILTER_EXPR})" $THREADS_FLAG > "$BASE_RAW" 2>&1
+              EXIT_BASE=$?
+              cargo-nextest nextest run --archive-file "$RUNNER_TEMP/delta/nextest-delta.tar.zst" --extract-to . --extract-overwrite \
+                --workspace-remap . --profile ci --no-tests=pass -E "(${FILTER_EXPR})" $THREADS_FLAG > "$DELTA_RAW" 2>&1
+              EXIT_DELTA=$?
+              set -e
+              cat "$BASE_RAW" "$DELTA_RAW" >> "$RUNNER_TEMP/ci-build.log"
+              sed 's/\x1b\[[0-9;]*m//g' "$BASE_RAW" "$DELTA_RAW" | grep -E '^ *(Finished |Summary \[)' | sed -E 's/^ *//' || true
+              PUBLIC=""
+              [ "$EXIT_BASE" -eq 0 ] && [ "$EXIT_DELTA" -eq 0 ] || NEXTEST_EXIT=1
+            else
+              set +e
+              cargo-nextest nextest run --archive-file "$RUNNER_TEMP/base/nextest-base.tar.zst" --extract-to . --extract-overwrite \
+                --workspace-remap . --profile ci --no-tests=pass -E "(${FILTER_EXPR})" $THREADS_FLAG > "$NEXTEST_RAW" 2>&1
+              NEXTEST_EXIT=$?
+              set -e
+              cat "$NEXTEST_RAW" >> "$RUNNER_TEMP/ci-build.log"
+              PUBLIC="$(sed 's/\x1b\[[0-9;]*m//g' "$NEXTEST_RAW" | grep -E '^ *(Finished |Summary \[)' | sed -E 's/^ *//' || true)"
+              printf '%s\n' "$PUBLIC"
+            fi
+          elif [ "$KIND" = "ruler" ]; then
             echo "Passo: cargo nextest run --archive-file (só a régua, modo $MODE)"
             export CADENTE_RULER_TIMES_OUT="$RUNNER_TEMP/ruler-times.json"
             if [ "$MODE" = "delta" ] && [ "$RULER_IN_DELTA" = "true" ]; then
@@ -1769,18 +1829,14 @@ jobs:
   tests-linux:
     name: ${{ matrix.kind }} ${{ matrix.os }}${{ matrix.part && format(' {0}/{1}', matrix.part, matrix.total) || '' }}
     needs: [resolve, build-tests-linux]
-    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true'
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.docs_only != 'true' && needs.resolve.outputs.already_green != 'true' && (needs.resolve.outputs.focus_target == '' || needs.resolve.outputs.focus_target == 'tests-linux' || needs.resolve.outputs.focus_target == 'ruler-linux')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions: *tests-permissions
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, kind: tests, part: "1", total: "3" }
-          - { os: ubuntu-latest, kind: tests, part: "2", total: "3" }
-          - { os: ubuntu-latest, kind: tests, part: "3", total: "3" }
-          - { os: ubuntu-latest, kind: ruler, part: "", total: "" }
+        include: ${{ fromJSON(needs.resolve.outputs.focus_target == 'tests-linux' && '[{"os":"ubuntu-latest","kind":"focus","part":"","total":""}]' || (needs.resolve.outputs.focus_target == 'ruler-linux' && '[{"os":"ubuntu-latest","kind":"ruler","part":"","total":""}]' || '[{"os":"ubuntu-latest","kind":"tests","part":"1","total":"3"},{"os":"ubuntu-latest","kind":"tests","part":"2","total":"3"},{"os":"ubuntu-latest","kind":"tests","part":"3","total":"3"},{"os":"ubuntu-latest","kind":"ruler","part":"","total":""}]')) }}
     defaults: *bash
     env: *run-tests-env
     steps: *run-tests-steps
@@ -1810,7 +1866,7 @@ jobs:
   preflight-windows:
     name: preflight windows
     needs: resolve
-    if: needs.resolve.outputs.lint_only == 'true' && inputs.windows_filter != ''
+    if: needs.resolve.outputs.lint_only == 'true' && inputs.windows_filter != '' && (needs.resolve.outputs.focus_target == '' || needs.resolve.outputs.focus_target == 'preflight-windows')
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
