@@ -879,29 +879,9 @@ jobs:
             exit 1
           fi
 
-      # R5 and R6 (ADR 0083 O1): no .rs or .slint above 400 lines or its ceiling in .config/lines.toml,
-      # and no clone beyond .config/clones.toml (jscpd 4.3.0, the DSH's configuration, in .jscpd.json).
-      # Only on Linux: both read files, not the system. Their output names private files, so it goes only
-      # to the sealed log.
-      - name: Node on the image
-        id: node
-        if: runner.os == 'Linux'
-        run: echo "major=$(node --version 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/')" >> "$GITHUB_OUTPUT"
-
-      - name: Node 22
-        if: runner.os == 'Linux' && steps.node.outputs.major != '22'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Cache jscpd (npm)
-        if: runner.os == 'Linux'
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-jscpd-4.3.0-${{ runner.os }}
-
-      - name: File size and duplication (cargo xtask lines, jscpd)
+      # R5 (ADR 0083 O1): file size ceilings and forbidden features run fast before Clippy;
+      # jscpd (R6, ~50s with Node) runs AFTER Clippy so compile/lint errors fail ~1 min earlier.
+      - name: File size and forbidden features (cargo xtask lines, forbid)
         if: runner.os == 'Linux'
         env:
           PLANT_SIZE: ${{ github.ref != 'refs/heads/main' && inputs.plant_size || 'none' }}
@@ -943,23 +923,6 @@ jobs:
               exit 1
             fi
           fi
-          echo "Passo: jscpd 4.3.0 (.jscpd.json)"
-          echo "== jscpd 4.3.0 ==" >> "$LOG"
-          set +e
-          npx --yes jscpd@4.3.0 --config .jscpd.json --reporters console,json --output "$RUNNER_TEMP/jscpd" crates xtask build >> "$LOG" 2>&1
-          JSCPD_EXIT=$?
-          set -e
-          CLONES="$(jq '.statistics.total.clones' "$RUNNER_TEMP/jscpd/jscpd-report.json" 2>/dev/null || echo "")"
-          CEILING="$(sed -n 's/^clones = \([0-9]*\)$/\1/p' .config/clones.toml)"
-          echo "jscpd: $CLONES clones, teto $CEILING" >> "$LOG"
-          if [ "$JSCPD_EXIT" -eq 0 ] && [ -n "$CLONES" ] && [ -n "$CEILING" ] && [ "$CLONES" -le "$CEILING" ]; then
-            echo "Resultado: OK"
-            if [ "$CLONES" -lt "$CEILING" ]; then echo "::notice::Há menos clones que o teto da .config/clones.toml; baixe o teto."; fi
-          else
-            echo "Resultado: FALHOU"
-            echo "jscpd" > "$RUNNER_TEMP/failed_step"
-            exit 1
-          fi
 
       - name: Clippy (cargo clippy)
         run: |
@@ -984,6 +947,48 @@ jobs:
           else
             echo "Resultado: FALHOU"
             echo "clippy" > "$RUNNER_TEMP/failed_step"
+            exit 1
+          fi
+
+      # R6 (ADR 0083 O1): runs after Clippy so compile/lint errors fail fast without waiting for Node + jscpd.
+      - name: Node on the image
+        id: node
+        if: runner.os == 'Linux'
+        run: echo "major=$(node --version 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/')" >> "$GITHUB_OUTPUT"
+
+      - name: Node 22
+        if: runner.os == 'Linux' && steps.node.outputs.major != '22'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache jscpd (npm)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-jscpd-4.3.0-${{ runner.os }}
+
+      - name: Duplication (jscpd)
+        if: runner.os == 'Linux'
+        run: |
+          set -uo pipefail
+          LOG="$RUNNER_TEMP/ci-build.log"
+          echo "Passo: jscpd 4.3.0 (.jscpd.json)"
+          echo "== jscpd 4.3.0 ==" >> "$LOG"
+          set +e
+          npx --yes jscpd@4.3.0 --config .jscpd.json --reporters console,json --output "$RUNNER_TEMP/jscpd" crates xtask build >> "$LOG" 2>&1
+          JSCPD_EXIT=$?
+          set -e
+          CLONES="$(jq '.statistics.total.clones' "$RUNNER_TEMP/jscpd/jscpd-report.json" 2>/dev/null || echo "")"
+          CEILING="$(sed -n 's/^clones = \([0-9]*\)$/\1/p' .config/clones.toml)"
+          echo "jscpd: $CLONES clones, teto $CEILING" >> "$LOG"
+          if [ "$JSCPD_EXIT" -eq 0 ] && [ -n "$CLONES" ] && [ -n "$CEILING" ] && [ "$CLONES" -le "$CEILING" ]; then
+            echo "Resultado: OK"
+            if [ "$CLONES" -lt "$CEILING" ]; then echo "::notice::Há menos clones que o teto da .config/clones.toml; baixe o teto."; fi
+          else
+            echo "Resultado: FALHOU"
+            echo "jscpd" > "$RUNNER_TEMP/failed_step"
             exit 1
           fi
 
@@ -1457,6 +1462,18 @@ jobs:
     steps: &run-tests-steps
       - name: Start the clock
         run: echo "t0=$(date +%s)" > "$RUNNER_TEMP/metrics.env"
+
+      - name: Fail-fast if pre-flight lint already failed
+        if: needs.resolve.outputs.lint_only == 'true' && needs.resolve.outputs.focus_target == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FAILED_LINT="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" \
+            --jq '[.jobs[] | select((.name | startswith("lint ")) and .conclusion == "failure") | .name] | join(", ")' 2>/dev/null || true)"
+          if [ -n "$FAILED_LINT" ]; then
+            echo "Fail-fast: lint already failed (${FAILED_LINT}); aborting pre-flight test shard immediately."
+            exit 1
+          fi
 
       - *win-defender-excl
 
