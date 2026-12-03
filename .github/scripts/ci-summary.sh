@@ -120,6 +120,11 @@ if [ -n "${HISTORY_DIR:-}" ] && [ -d "$HISTORY_DIR" ]; then
     echo "p50 $(min "$p50") e p90 $(min "$p90") nas últimas ${n} rodadas que compilaram (meta: p90 de até 10 min)."
     echo "Fora da conta: ${docs} sem código e ${tool} com troca de toolchain, entre as 20 últimas de cada tipo."
     echo "Rodadas com algum job sem cache: ${cold:-nenhuma}."
+    recent_cold="$(printf '%s\n' "$counted" | tail -2 | awk -F'\t' '$7 > 0' | wc -l | tr -d ' ')"
+    if [ "${recent_cold:-0}" -ge 2 ]; then
+      echo
+      echo "> **[RSI] Degradação de cache:** as últimas 2 rodadas compiladas tiveram jobs sem cache; considere rodar \`native-ci.yml\` com \`warm_up=true\` ou revisar \`prune-rust-caches.sh\`."
+    fi
   fi
   # W10: the runs that published a beta (columns 8 and 9 since W10), from the dispatch to publish, minus
   # the runner queue on the critical path; the toolchain change stays out.
@@ -132,3 +137,21 @@ if [ -n "${HISTORY_DIR:-}" ] && [ -d "$HISTORY_DIR" ]; then
     echo "Do disparo ao publish, sem a fila por runner: p50 $(min "${stats% *}") e p90 $(min "${stats#* }") nas últimas ${nb} rodadas que publicaram beta (meta: p90 de até 10 min; runs $(printf '%s\n' "$beta" | cut -f1 | paste -sd, -))."
   fi
 fi
+
+# RSI: detect test shard imbalance across 1/3, 2/3, 3/3 on each OS.
+for os in macos-15 ubuntu-latest windows-latest; do
+  imbalance="$(jq -r --arg os "$os" '
+    [.[] | select(.conclusion == "success" and .started_at != null and .completed_at != null)
+      | select(.name | test("^tests " + $os + " [0-9]+/[0-9]+$"))
+      | ((.completed_at | fromdate) - (.started_at | fromdate))] as $d
+    | if ($d | length) >= 2 then
+        ($d | min) as $lo | ($d | max) as $hi
+        | if ($hi - $lo) > 60 and ($lo == 0 or ($hi / $lo) >= 1.8) then "\($lo)\t\($hi)" else "" end
+      else "" end' "$jobs_json" 2>/dev/null || true)"
+  if [ -n "$imbalance" ]; then
+    lo="${imbalance%%$'\t'*}"
+    hi="${imbalance#*$'\t'}"
+    echo
+    echo "> **[RSI] Desbalanceamento de shards (${os}):** shard mais rápido $(min "$lo") vs mais lento $(min "$hi"); avalie ajustar a partição ou atualizar \`.config/ruler-times.json\`."
+  fi
+done
