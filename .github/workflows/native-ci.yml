@@ -811,7 +811,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
           for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
 
       # W6 (ADR 0082): only the toolchain rust-toolchain.toml pins, with its components (installing
@@ -1120,7 +1120,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
           for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
 
       - name: Clone private repository, Rust toolchain and system libraries
@@ -1483,7 +1483,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
           for F in .github/scripts/clone-private.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
 
       - name: Clone private repository
@@ -1900,7 +1900,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
           for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
       - name: Clone private repository, Rust toolchain and nextest
         env:
@@ -2109,7 +2109,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
           for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
 
       - name: Clone private repository and wasm32 target
@@ -2215,7 +2215,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/scripts"
           for F in .github/scripts/clone-private.sh .github/scripts/prepare-job.sh .github/scripts/ci-log-crypto.cjs .github/ci-log-key.pub.pem .github/scripts/smoke-measure.py; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/scripts/${F##*/}" "$BASE/$F"
           done
 
       - name: Clone the private repository at the commit, Rust toolchain and system libraries
