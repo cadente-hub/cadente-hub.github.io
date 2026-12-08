@@ -2314,7 +2314,7 @@ jobs:
           set -euo pipefail
           echo "Passo: cargo build --release --target $T"
           START=$(date +%s)
-          if cargo build --config .ci/.cargo/release-config.toml --release -p cadente-app -p cadente-launcher --features cadente-app/extra-grammars --target "$T" --timings >> "$RUNNER_TEMP/release-build.log" 2>&1; then
+          if cargo build --config .ci/.cargo/release-config.toml --release -p cadente-app -p cadente-launcher -p cadente-cli --features cadente-app/extra-grammars --target "$T" --timings >> "$RUNNER_TEMP/release-build.log" 2>&1; then
             echo "compile_s=$(( $(date +%s) - START ))" >> "$RUNNER_TEMP/metrics.env"
             cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/timings-$T.html" 2>/dev/null || true
             sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/release-build.log" | grep -E '^ *Finished ' | sed -E 's/^ *//' | tail -1 || true
@@ -2377,7 +2377,7 @@ jobs:
       - name: Ad-hoc signature of the update binaries (macOS)
         if: runner.os == 'macOS'
         run: |
-          for BIN in "target/${{ matrix.target }}/release/cadente-native-ui" "target/${{ matrix.target }}/release/cadente"; do
+          for BIN in "target/${{ matrix.target }}/release/cadente-native-ui" "target/${{ matrix.target }}/release/cadente" "target/${{ matrix.target }}/release/cadente-ctl"; do
             codesign --verify "$BIN" 2>/dev/null || codesign --force --sign - "$BIN"
           done
 
@@ -2402,6 +2402,8 @@ jobs:
             target/${{ matrix.target }}/release/cadente-native-ui.exe
             target/${{ matrix.target }}/release/cadente
             target/${{ matrix.target }}/release/cadente.exe
+            target/${{ matrix.target }}/release/cadente-ctl
+            target/${{ matrix.target }}/release/cadente-ctl.exe
           if-no-files-found: error
           retention-days: 1
 
